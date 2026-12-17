@@ -1,0 +1,12 @@
+services:
+  capi-dedup-gateway:
+    build: .
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      HOST: "0.0.0.0"
+      HMAC_SECRET: "${HMAC_SECRET:?HMAC_SECRET is required (at least 32 characters)}"
+      HMAC_WINDOW_SECONDS: "${HMAC_WINDOW_SECONDS:-300}"
+      DEDUP_TTL_SECONDS: "${DEDUP_TTL_SECONDS:-172800}"
+    restart: unless-stopped
