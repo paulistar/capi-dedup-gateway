@@ -290,4 +290,84 @@ describe('HTTP Integration: capi-dedup-gateway', () => {
     expect(snippetJson.consentDefault).toBe('denied');
     expect(snippetJson.snippet).toContain('GTM-XYZ9876');
   });
+
+  it('supports browser-safe POST /api/v1/web-events with origin allowlist, 7d eventTime guard, and 64KB limit', async () => {
+    const nowSec = 1_700_000_000;
+    const app = createApp({
+      hmacSecret: TEST_SECRET,
+      allowedWebOrigins: ['https://shop.example.com'],
+      maxBodyBytes: 1024,
+      nowSeconds: () => nowSec,
+    });
+
+    const deniedRes = await app.request('/api/v1/web-events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example.com' },
+      body: JSON.stringify({
+        pixelId: '123456',
+        eventName: 'PageView',
+        eventId: 'web_1',
+        userData: { client_ip_address: '203.0.113.1' },
+      }),
+    });
+    expect(deniedRes.status).toBe(403);
+
+    const staleEventRes = await app.request('/api/v1/web-events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://shop.example.com' },
+      body: JSON.stringify({
+        pixelId: '123456',
+        eventName: 'Purchase',
+        eventId: 'web_old',
+        eventTime: nowSec - 8 * 24 * 60 * 60,
+        userData: { em: 'buyer@example.com' },
+      }),
+    });
+    expect(staleEventRes.status).toBe(400);
+    expect((await staleEventRes.json()).error).toBe('EVENT_TIME_OUT_OF_WINDOW');
+
+    const okRes = await app.request('/api/v1/web-events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://shop.example.com' },
+      body: JSON.stringify({
+        pixelId: '123456',
+        eventName: 'Lead',
+        eventId: 'web_ok_1',
+        actionSource: 'website',
+        eventTime: nowSec - 10,
+        userData: { em: 'buyer@example.com' },
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get('access-control-allow-origin')).toBe('https://shop.example.com');
+    expect((await okRes.json()).status).toBe('ACCEPTED');
+
+    const tooLargeRes = await app.request('/api/v1/web-events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://shop.example.com' },
+      body: 'x'.repeat(2048),
+    });
+    expect(tooLargeRes.status).toBe(413);
+
+    const preflightOk = await app.request('/api/v1/web-events', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://shop.example.com' },
+    });
+    expect(preflightOk.status).toBe(204);
+    expect(preflightOk.headers.get('access-control-allow-origin')).toBe('https://shop.example.com');
+    expect(preflightOk.headers.get('access-control-allow-methods')).toContain('POST');
+
+    const failClosedApp = createApp({ hmacSecret: TEST_SECRET });
+    const failClosedRes = await failClosedApp.request('/api/v1/web-events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://any.example.com' },
+      body: JSON.stringify({
+        pixelId: '123456',
+        eventName: 'PageView',
+        eventId: 'web_fc',
+        userData: {},
+      }),
+    });
+    expect(failClosedRes.status).toBe(403);
+  });
 });

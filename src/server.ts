@@ -19,6 +19,10 @@ if (!rawHmacSecret) {
 }
 const hmacWindowSeconds = Number(process.env.HMAC_WINDOW_SECONDS ?? 300);
 const dedupTtlSeconds = Number(process.env.DEDUP_TTL_SECONDS ?? 172_800);
+const allowedWebOrigins = (process.env.ALLOWED_ORIGINS ?? '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
 
 const dedupStore = new InMemoryDedupStore({
   defaultTtlSeconds: dedupTtlSeconds,
@@ -28,6 +32,7 @@ const app = createApp({
   hmacSecret,
   hmacWindowSeconds,
   dedupStore,
+  allowedWebOrigins,
 });
 
 serve(

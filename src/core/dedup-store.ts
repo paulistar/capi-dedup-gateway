@@ -37,18 +37,21 @@ interface MemoryEntry {
 
 export interface InMemoryDedupStoreOptions {
   defaultTtlSeconds?: number;
+  maxEntries?: number;
   now?: () => number;
 }
 
 export class InMemoryDedupStore implements DedupStore {
   private readonly entries = new Map<string, MemoryEntry>();
   private readonly defaultTtlSeconds: number;
+  private readonly maxEntries: number;
   private readonly now: () => number;
   private acceptedCount = 0;
   private droppedCount = 0;
 
   constructor(options: InMemoryDedupStoreOptions = {}) {
     this.defaultTtlSeconds = options.defaultTtlSeconds ?? 172_800; // 48h
+    this.maxEntries = options.maxEntries ?? 50_000;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -81,8 +84,13 @@ export class InMemoryDedupStore implements DedupStore {
       expiresAt: currentMs + ttlMs,
     };
 
-    if (this.entries.size > 10_000) {
+    if (this.entries.size >= this.maxEntries) {
       this.pruneExpired(currentMs);
+    }
+    while (this.entries.size >= this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.entries.delete(oldestKey);
     }
 
     this.entries.set(compositeKey, entry);

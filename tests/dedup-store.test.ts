@@ -87,4 +87,18 @@ describe('Idempotent Deduplication Store', () => {
     expect((await redisStore.checkAndMark(key)).status).toBe('DEDUP_DROPPED');
     expect(await redisStore.has(key)).toBe(true);
   });
+
+  it('enforces maxEntries FIFO eviction to prevent unbounded memory growth', async () => {
+    const store = new InMemoryDedupStore({ defaultTtlSeconds: 3600, maxEntries: 3 });
+
+    await store.checkAndMark({ pixelId: 'p', eventName: 'Lead', eventId: '1' });
+    await store.checkAndMark({ pixelId: 'p', eventName: 'Lead', eventId: '2' });
+    await store.checkAndMark({ pixelId: 'p', eventName: 'Lead', eventId: '3' });
+    await store.checkAndMark({ pixelId: 'p', eventName: 'Lead', eventId: '4' });
+
+    const stats = await store.stats();
+    expect(stats.activeKeys).toBe(3);
+    expect(await store.has({ pixelId: 'p', eventName: 'Lead', eventId: '1' })).toBe(false);
+    expect(await store.has({ pixelId: 'p', eventName: 'Lead', eventId: '4' })).toBe(true);
+  });
 });

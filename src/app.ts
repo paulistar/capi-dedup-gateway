@@ -14,13 +14,84 @@ export interface CreateAppOptions {
   hmacSecret: string;
   hmacWindowSeconds?: number;
   dedupStore?: DedupStore;
+  allowedWebOrigins?: string[];
+  maxBodyBytes?: number;
   nowSeconds?: () => number;
+}
+
+const META_CAPI_MAX_AGE_SECONDS = 7 * 24 * 60 * 60; // 7 days (Meta CAPI v24 limit)
+const META_CAPI_MAX_FUTURE_SECONDS = 60;
+const DEFAULT_MAX_BODY_BYTES = 65_536; // 64 KB
+
+async function processConversionEvent(
+  payload: ReturnType<typeof offlineConversionSchema.parse>,
+  dedupStore: DedupStore,
+  currentNow: number
+) {
+  if (!payload.consentGranted) {
+    return {
+      statusCode: 202 as const,
+      body: {
+        status: 'CONSENT_DENIED' as const,
+        forwarded: false,
+        pixelId: payload.pixelId,
+        eventName: payload.eventName,
+        eventId: payload.eventId,
+      },
+    };
+  }
+
+  if (payload.eventTime !== undefined) {
+    if (
+      payload.eventTime < currentNow - META_CAPI_MAX_AGE_SECONDS ||
+      payload.eventTime > currentNow + META_CAPI_MAX_FUTURE_SECONDS
+    ) {
+      return {
+        statusCode: 400 as const,
+        body: {
+          error: 'EVENT_TIME_OUT_OF_WINDOW',
+          message: 'Meta CAPI v24 requires eventTime within the last 7 days and not in the future.',
+        },
+      };
+    }
+  }
+
+  const dedupResult = await dedupStore.checkAndMark({
+    pixelId: payload.pixelId,
+    eventName: payload.eventName,
+    eventId: payload.eventId,
+  });
+
+  const { userData, sha256Fields } = normalizeAndHashCapiUserData(payload.userData);
+  const emq = evaluateEmq(userData as Record<string, unknown>);
+
+  return {
+    statusCode: 200 as const,
+    body: {
+      status: dedupResult.status,
+      forwarded: dedupResult.status === 'ACCEPTED',
+      dedupKey: dedupResult.key,
+      firstSeenAt: dedupResult.firstSeenAt,
+      expiresAt: dedupResult.expiresAt,
+      pixelId: payload.pixelId,
+      eventName: payload.eventName,
+      eventId: payload.eventId,
+      actionSource: payload.actionSource,
+      eventTime: payload.eventTime ?? currentNow,
+      sha256Fields,
+      userData,
+      customData: payload.customData ?? {},
+      emq,
+    },
+  };
 }
 
 export function createApp(options: CreateAppOptions): Hono {
   const app = new Hono();
   const dedupStore = options.dedupStore ?? new InMemoryDedupStore();
   const hmacWindowSeconds = options.hmacWindowSeconds ?? 300;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const allowedWebOrigins = (options.allowedWebOrigins ?? []).map((o) => o.trim()).filter(Boolean);
   const nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
 
   app.get('/health', async (c) => {
@@ -34,6 +105,10 @@ export function createApp(options: CreateAppOptions): Hono {
 
   app.post('/api/v1/offline-conversion', async (c) => {
     const rawBody = await c.req.text();
+    if (Buffer.byteLength(rawBody, 'utf8') > maxBodyBytes) {
+      return c.json({ error: 'Payload Too Large' }, 413);
+    }
+
     const signatureHeader = c.req.header('x-signature');
     const timestampHeader = c.req.header('x-timestamp');
 
@@ -74,49 +149,60 @@ export function createApp(options: CreateAppOptions): Hono {
       );
     }
 
-    const payload = validation.data;
+    const outcome = await processConversionEvent(validation.data, dedupStore, nowSeconds());
+    return c.json(outcome.body, outcome.statusCode);
+  });
 
-    if (!payload.consentGranted) {
+  function isAllowedWebOrigin(origin: string | undefined): origin is string {
+    return Boolean(origin && allowedWebOrigins.includes(origin));
+  }
+
+  app.options('/api/v1/web-events', (c) => {
+    const origin = c.req.header('origin');
+    if (!isAllowedWebOrigin(origin)) {
+      return c.json({ error: 'Forbidden', reason: 'ORIGIN_NOT_ALLOWED' }, 403);
+    }
+    c.header('Access-Control-Allow-Origin', origin);
+    c.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    c.header('Access-Control-Allow-Headers', 'Content-Type');
+    c.header('Access-Control-Max-Age', '86400');
+    c.header('Vary', 'Origin');
+    return c.body(null, 204);
+  });
+
+  app.post('/api/v1/web-events', async (c) => {
+    const origin = c.req.header('origin');
+    if (!isAllowedWebOrigin(origin)) {
+      return c.json({ error: 'Forbidden', reason: 'ORIGIN_NOT_ALLOWED' }, 403);
+    }
+
+    const rawBody = await c.req.text();
+    if (Buffer.byteLength(rawBody, 'utf8') > maxBodyBytes) {
+      return c.json({ error: 'Payload Too Large' }, 413);
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(rawBody);
+    } catch {
+      return c.json({ error: 'Invalid JSON payload' }, 400);
+    }
+
+    const validation = offlineConversionSchema.safeParse(parsedJson);
+    if (!validation.success) {
       return c.json(
         {
-          status: 'CONSENT_DENIED',
-          forwarded: false,
-          pixelId: payload.pixelId,
-          eventName: payload.eventName,
-          eventId: payload.eventId,
+          error: 'Validation failed',
+          issues: validation.error.issues,
         },
-        202
+        400
       );
     }
 
-    const dedupResult = await dedupStore.checkAndMark({
-      pixelId: payload.pixelId,
-      eventName: payload.eventName,
-      eventId: payload.eventId,
-    });
-
-    const { userData, sha256Fields } = normalizeAndHashCapiUserData(payload.userData);
-    const emq = evaluateEmq(userData as Record<string, unknown>);
-
-    return c.json(
-      {
-        status: dedupResult.status,
-        forwarded: dedupResult.status === 'ACCEPTED',
-        dedupKey: dedupResult.key,
-        firstSeenAt: dedupResult.firstSeenAt,
-        expiresAt: dedupResult.expiresAt,
-        pixelId: payload.pixelId,
-        eventName: payload.eventName,
-        eventId: payload.eventId,
-        actionSource: payload.actionSource,
-        eventTime: payload.eventTime ?? nowSeconds(),
-        sha256Fields,
-        userData,
-        customData: payload.customData ?? {},
-        emq,
-      },
-      200
-    );
+    const outcome = await processConversionEvent(validation.data, dedupStore, nowSeconds());
+    c.header('Access-Control-Allow-Origin', origin);
+    c.header('Vary', 'Origin');
+    return c.json(outcome.body, outcome.statusCode);
   });
 
   app.post('/api/v1/emq/evaluate', async (c) => {
