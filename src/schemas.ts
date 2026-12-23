@@ -21,6 +21,23 @@ export const capiUserDataSchema = z
   })
   .strict();
 
+export const orderEvidenceSchema = z.object({
+  orderId: z.string().trim().min(1).max(128),
+  currency: z.string().trim().length(3).toUpperCase(),
+  value: z.number().nonnegative(),
+  items: z
+    .array(
+      z.object({
+        id: z.string().trim().min(1).max(128),
+        quantity: z.number().int().positive(),
+        itemPrice: z.number().nonnegative(),
+      })
+    )
+    .min(1),
+  termsVersion: z.string().trim().max(64).optional(),
+  mandateId: z.string().trim().max(128).optional(),
+});
+
 export const offlineConversionSchema = z.object({
   pixelId: z
     .string()
@@ -43,6 +60,7 @@ export const offlineConversionSchema = z.object({
     })
     .catchall(z.unknown())
     .optional(),
+  orderEvidence: orderEvidenceSchema.optional(),
 });
 
 export const emqEvaluateSchema = z.object({

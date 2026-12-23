@@ -25,9 +25,12 @@ flowchart LR
   - Strips spaces and hyphens from ZIP/CEP codes (`zp`).
   - Detects pre-hashed 64-character SHA-256 hex strings to prevent double-hashing.
   - Preserves click/browser identifiers (`fbp`, `fbc`, `lead_id`, `client_ip_address`, `client_user_agent`) unhashed as required by Meta CAPI.
-- **Idempotent Deduplication Store**:
+- **Two-State Lease & Tiered Deduplication Store**:
   - Composite key `(pixelId, eventName, eventId)` with configurable TTL (default 48h).
-  - Includes `InMemoryDedupStore` and a pluggable `RedisDedupStore` adapter (`SET ... EX ... NX`), ready for Redis or Postgres backends.
+  - Supports two-state `PROCESSING -> SENT` leases (`acquireLease`, `commitSent`, `releaseLease`) with fencing tokens so transient Meta CAPI `5xx` or timeouts never poison the deduplication key for 48h.
+  - Includes `InMemoryDedupStore` (with a fail-loud multi-replica production guard), `RedisDedupStore` (`SET ... EX ... NX` + Lua lease scripts), `PostgresUniqueDedupStore` (`UNIQUE (pixel_id, event_name, event_id)`), and `TieredDedupStore` so Redis restarts or evictions never duplicate revenue (`Purchase`) events.
+- **Canonical Order Evidence Integrity Helper**:
+  - Optional `orderEvidence` payload computes a deterministic SHA-256 `orderEvidenceHash` over canonicalized order items, currency, value, and terms version without exposing PII.
 - **Event Match Quality (EMQ 0-10) Evaluator**:
   - Computes weighted match score (`0` to `10`), band (`Poor`, `OK`, `Good`, `Great`), covered parameters, and prioritized `missingRecommended` hints.
 - **Web/GTM Snippet Generator (Google Consent Mode v2)**:
@@ -85,6 +88,10 @@ x-signature: sha256=<hex_digest>
 | `HMAC_SECRET` | dev fallback | Shared secret for `/api/v1/offline-conversion` |
 | `HMAC_WINDOW_SECONDS` | `300` | Maximum allowed clock skew / replay window in seconds |
 | `DEDUP_TTL_SECONDS` | `172800` | Deduplication key TTL in seconds (48 hours) |
+
+## Acknowledgments
+
+Special thanks to [Thushara Sanjeewa](https://www.linkedin.com/in/thusharadev/) for the architectural feedback on two-state `PROCESSING -> SENT` lease deduplication to avoid 48h key poisoning on transient 5xx/timeouts, durable PostgreSQL `UNIQUE (pixel_id, event_name, event_id)` revenue-event backing alongside Redis fast-path checks, and fail-loud single-replica guards for in-memory stores.
 
 ## License
 

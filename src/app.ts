@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { type DedupStore, InMemoryDedupStore } from './core/dedup-store.js';
 import { evaluateEmq } from './core/emq.js';
 import { normalizeAndHashCapiUserData } from './core/hasher.js';
+import { computeOrderEvidenceHash } from './core/order-evidence.js';
 import { buildConsentSnippet } from './core/snippet-generator.js';
 import {
   emqEvaluateSchema,
@@ -10,6 +11,14 @@ import {
 } from './schemas.js';
 import { verifyHmacSignature } from './security/hmac.js';
 
+export interface CapiDispatchResult {
+  ok: boolean;
+  status: number;
+  retryable?: boolean;
+}
+
+export type CapiDispatcher = (eventPayload: Record<string, unknown>) => Promise<CapiDispatchResult>;
+
 export interface CreateAppOptions {
   hmacSecret: string;
   hmacWindowSeconds?: number;
@@ -17,6 +26,8 @@ export interface CreateAppOptions {
   allowedWebOrigins?: string[];
   maxBodyBytes?: number;
   nowSeconds?: () => number;
+  capiDispatcher?: CapiDispatcher;
+  leaseTtlSeconds?: number;
 }
 
 const META_CAPI_MAX_AGE_SECONDS = 7 * 24 * 60 * 60; // 7 days (Meta CAPI v24 limit)
@@ -26,7 +37,8 @@ const DEFAULT_MAX_BODY_BYTES = 65_536; // 64 KB
 async function processConversionEvent(
   payload: ReturnType<typeof offlineConversionSchema.parse>,
   dedupStore: DedupStore,
-  currentNow: number
+  currentNow: number,
+  options: { capiDispatcher?: CapiDispatcher; leaseTtlSeconds?: number }
 ) {
   if (!payload.consentGranted) {
     return {
@@ -56,32 +68,162 @@ async function processConversionEvent(
     }
   }
 
-  const dedupResult = await dedupStore.checkAndMark({
+  const { userData, sha256Fields } = normalizeAndHashCapiUserData(payload.userData);
+  const emq = evaluateEmq(userData as Record<string, unknown>);
+  const orderEvidenceHash = payload.orderEvidence
+    ? computeOrderEvidenceHash(payload.orderEvidence)
+    : undefined;
+
+  const dedupKey = {
     pixelId: payload.pixelId,
     eventName: payload.eventName,
     eventId: payload.eventId,
-  });
+  };
 
-  const { userData, sha256Fields } = normalizeAndHashCapiUserData(payload.userData);
-  const emq = evaluateEmq(userData as Record<string, unknown>);
+  if (!options.capiDispatcher) {
+    const dedupResult = await dedupStore.checkAndMark(dedupKey);
+    return {
+      statusCode: 200 as const,
+      body: {
+        status: dedupResult.status,
+        forwarded: dedupResult.status === 'ACCEPTED',
+        dedupKey: dedupResult.key,
+        firstSeenAt: dedupResult.firstSeenAt,
+        expiresAt: dedupResult.expiresAt,
+        pixelId: payload.pixelId,
+        eventName: payload.eventName,
+        eventId: payload.eventId,
+        actionSource: payload.actionSource,
+        eventTime: payload.eventTime ?? currentNow,
+        sha256Fields,
+        userData,
+        customData: payload.customData ?? {},
+        ...(orderEvidenceHash ? { orderEvidenceHash } : {}),
+        emq,
+      },
+    };
+  }
+
+  const lease = await dedupStore.acquireLease(dedupKey, options.leaseTtlSeconds);
+  if (lease.status === 'DEDUP_DROPPED') {
+    return {
+      statusCode: 200 as const,
+      body: {
+        status: 'DEDUP_DROPPED' as const,
+        dedupState: lease.state,
+        forwarded: false,
+        dedupKey: lease.key,
+        firstSeenAt: lease.firstSeenAt,
+        expiresAt: lease.expiresAt,
+        pixelId: payload.pixelId,
+        eventName: payload.eventName,
+        eventId: payload.eventId,
+        actionSource: payload.actionSource,
+        eventTime: payload.eventTime ?? currentNow,
+        sha256Fields,
+        userData,
+        customData: payload.customData ?? {},
+        ...(orderEvidenceHash ? { orderEvidenceHash } : {}),
+        emq,
+      },
+    };
+  }
+
+  const dispatchPayload: Record<string, unknown> = {
+    pixelId: payload.pixelId,
+    eventName: payload.eventName,
+    eventId: payload.eventId,
+    actionSource: payload.actionSource,
+    eventTime: payload.eventTime ?? currentNow,
+    userData,
+    customData: payload.customData ?? {},
+    ...(orderEvidenceHash ? { orderEvidenceHash } : {}),
+  };
+
+  let dispatchResult: CapiDispatchResult;
+  try {
+    dispatchResult = await options.capiDispatcher(dispatchPayload);
+  } catch {
+    if (lease.leaseToken) {
+      await dedupStore.releaseLease(dedupKey, lease.leaseToken);
+    }
+    return {
+      statusCode: 502 as const,
+      body: {
+        status: 'DISPATCH_RETRYABLE_FAILURE' as const,
+        forwarded: false,
+        leaseReleased: true,
+        dedupKey: lease.key,
+        pixelId: payload.pixelId,
+        eventName: payload.eventName,
+        eventId: payload.eventId,
+      },
+    };
+  }
+
+  if (dispatchResult.ok) {
+    if (lease.leaseToken) {
+      await dedupStore.commitSent(dedupKey, lease.leaseToken);
+    }
+    return {
+      statusCode: 200 as const,
+      body: {
+        status: 'ACCEPTED' as const,
+        dedupState: 'SENT' as const,
+        forwarded: true,
+        dedupKey: lease.key,
+        firstSeenAt: lease.firstSeenAt,
+        expiresAt: lease.expiresAt,
+        pixelId: payload.pixelId,
+        eventName: payload.eventName,
+        eventId: payload.eventId,
+        actionSource: payload.actionSource,
+        eventTime: payload.eventTime ?? currentNow,
+        sha256Fields,
+        userData,
+        customData: payload.customData ?? {},
+        ...(orderEvidenceHash ? { orderEvidenceHash } : {}),
+        emq,
+      },
+    };
+  }
+
+  if (lease.leaseToken) {
+    await dedupStore.releaseLease(dedupKey, lease.leaseToken);
+  }
+
+  const isRetryable =
+    dispatchResult.retryable === true ||
+    dispatchResult.status >= 500 ||
+    dispatchResult.status === 429;
+
+  if (isRetryable) {
+    return {
+      statusCode: 502 as const,
+      body: {
+        status: 'DISPATCH_RETRYABLE_FAILURE' as const,
+        forwarded: false,
+        leaseReleased: true,
+        upstreamStatus: dispatchResult.status,
+        dedupKey: lease.key,
+        pixelId: payload.pixelId,
+        eventName: payload.eventName,
+        eventId: payload.eventId,
+      },
+    };
+  }
 
   return {
-    statusCode: 200 as const,
+    statusCode: 422 as const,
     body: {
-      status: dedupResult.status,
-      forwarded: dedupResult.status === 'ACCEPTED',
-      dedupKey: dedupResult.key,
-      firstSeenAt: dedupResult.firstSeenAt,
-      expiresAt: dedupResult.expiresAt,
+      status: 'DISPATCH_REJECTED' as const,
+      forwarded: false,
+      leaseReleased: true,
+      upstreamStatus: dispatchResult.status,
+      dedupKey: lease.key,
       pixelId: payload.pixelId,
       eventName: payload.eventName,
       eventId: payload.eventId,
-      actionSource: payload.actionSource,
-      eventTime: payload.eventTime ?? currentNow,
-      sha256Fields,
-      userData,
-      customData: payload.customData ?? {},
-      emq,
     },
   };
 }
@@ -149,7 +291,10 @@ export function createApp(options: CreateAppOptions): Hono {
       );
     }
 
-    const outcome = await processConversionEvent(validation.data, dedupStore, nowSeconds());
+    const outcome = await processConversionEvent(validation.data, dedupStore, nowSeconds(), {
+      capiDispatcher: options.capiDispatcher,
+      leaseTtlSeconds: options.leaseTtlSeconds,
+    });
     return c.json(outcome.body, outcome.statusCode);
   });
 
@@ -199,7 +344,10 @@ export function createApp(options: CreateAppOptions): Hono {
       );
     }
 
-    const outcome = await processConversionEvent(validation.data, dedupStore, nowSeconds());
+    const outcome = await processConversionEvent(validation.data, dedupStore, nowSeconds(), {
+      capiDispatcher: options.capiDispatcher,
+      leaseTtlSeconds: options.leaseTtlSeconds,
+    });
     c.header('Access-Control-Allow-Origin', origin);
     c.header('Vary', 'Origin');
     return c.json(outcome.body, outcome.statusCode);

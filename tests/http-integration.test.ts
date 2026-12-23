@@ -370,4 +370,60 @@ describe('HTTP Integration: capi-dedup-gateway', () => {
     });
     expect(failClosedRes.status).toBe(403);
   });
+
+  it('releases dedup lease on transient 5xx capiDispatcher failure so retries succeed without 48h poisoning', async () => {
+    const nowSec = 1_700_000_000;
+    let attempt = 0;
+
+    const app = createApp({
+      hmacSecret: TEST_SECRET,
+      nowSeconds: () => nowSec,
+      dedupStore: new InMemoryDedupStore({ now: () => nowSec * 1000 }),
+      capiDispatcher: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return { ok: false, status: 503, retryable: true };
+        }
+        return { ok: true, status: 200 };
+      },
+    });
+
+    const payload = JSON.stringify({
+      pixelId: '987654321',
+      eventName: 'Purchase',
+      eventId: 'pix_retry_1',
+      userData: { em: 'buyer@example.com', ph: '11987654321' },
+      orderEvidence: {
+        orderId: 'pix_retry_1',
+        currency: 'BRL',
+        value: 197,
+        items: [{ id: 'PLAN-PRO', quantity: 1, itemPrice: 197 }],
+      },
+    });
+    const sig = signHmacPayload(TEST_SECRET, nowSec, payload);
+    const headers = {
+      'Content-Type': 'application/json',
+      'x-timestamp': String(nowSec),
+      'x-signature': sig,
+    };
+
+    const first = await app.request('/api/v1/offline-conversion', { method: 'POST', headers, body: payload });
+    expect(first.status).toBe(502);
+    const firstJson = await first.json();
+    expect(firstJson.status).toBe('DISPATCH_RETRYABLE_FAILURE');
+    expect(firstJson.leaseReleased).toBe(true);
+
+    const second = await app.request('/api/v1/offline-conversion', { method: 'POST', headers, body: payload });
+    expect(second.status).toBe(200);
+    const secondJson = await second.json();
+    expect(secondJson.status).toBe('ACCEPTED');
+    expect(secondJson.dedupState).toBe('SENT');
+    expect(secondJson.orderEvidenceHash).toMatch(/^[a-f0-9]{64}$/);
+
+    const third = await app.request('/api/v1/offline-conversion', { method: 'POST', headers, body: payload });
+    expect(third.status).toBe(200);
+    const thirdJson = await third.json();
+    expect(thirdJson.status).toBe('DEDUP_DROPPED');
+    expect(thirdJson.dedupState).toBe('SENT');
+  });
 });

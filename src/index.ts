@@ -1,15 +1,30 @@
-export { createApp, type CreateAppOptions } from './app.js';
 export {
+  createApp,
+  type CapiDispatcher,
+  type CapiDispatchResult,
+  type CreateAppOptions,
+} from './app.js';
+export {
+  assertSingleReplicaEnvironment,
   buildCompositeDedupKey,
+  DEDUP_LEDGER_MIGRATION_SQL,
   InMemoryDedupStore,
+  MultiReplicaInMemoryDedupError,
+  PostgresUniqueDedupStore,
   RedisDedupStore,
+  TieredDedupStore,
   type DedupKey,
+  type DedupLeaseResult,
+  type DedupLeaseStatus,
   type DedupResult,
+  type DedupState,
   type DedupStats,
   type DedupStatus,
   type DedupStore,
   type InMemoryDedupStoreOptions,
   type RedisLikeClient,
+  type SqlQueryExecutor,
+  type TieredDedupStoreOptions,
 } from './core/dedup-store.js';
 export {
   classifyEmqBand,
@@ -28,6 +43,13 @@ export {
   type HashUserDataResult,
   type NormalizedCapiUserData,
 } from './core/hasher.js';
+export {
+  canonicalizeJson,
+  computeOrderEvidenceHash,
+  verifyOrderEvidenceHash,
+  type OrderEvidenceItem,
+  type OrderEvidenceSnapshot,
+} from './core/order-evidence.js';
 export {
   buildConsentSnippet,
   type BuildSnippetInput,
