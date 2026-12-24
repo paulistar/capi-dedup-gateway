@@ -26,6 +26,9 @@ export function createMetaGraphCapiDispatcher(options: {
           event_time: eventPayload.eventTime,
           event_id: eventPayload.eventId,
           action_source: eventPayload.actionSource,
+          ...(eventPayload.eventSourceUrl
+            ? { event_source_url: eventPayload.eventSourceUrl }
+            : {}),
           user_data: eventPayload.userData,
           custom_data: eventPayload.customData,
         },
@@ -75,6 +78,7 @@ export function startGatewayServer(): void {
     hmacWindowSeconds: config.hmacWindowSeconds,
     dedupStore,
     allowedWebOrigins: [...config.allowedWebOrigins],
+    allowedPixelIds: [...config.allowedPixelIds],
     capiDispatcher,
     leaseTtlSeconds: config.dedupLeaseTtlSeconds,
   });

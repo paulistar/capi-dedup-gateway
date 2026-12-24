@@ -15,21 +15,50 @@ export interface OrderEvidenceSnapshot {
   mandateId?: string;
 }
 
-function sortCanonical(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(sortCanonical);
+function sortCanonical(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new Error('CANONICAL_JSON_NON_FINITE_NUMBER');
+    }
+    return Object.is(value, -0) ? 0 : value;
   }
-  if (value !== null && typeof value === 'object') {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const entry = (value as Record<string, unknown>)[key];
+  if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') {
+    throw new Error(`CANONICAL_JSON_UNSUPPORTED_TYPE:${typeof value}`);
+  }
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw new Error('CANONICAL_JSON_INVALID_DATE');
+    }
+    return value.toISOString();
+  }
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (seen.has(value)) {
+    throw new Error('CANONICAL_JSON_CIRCULAR_REFERENCE');
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => sortCanonical(item, seen));
+    }
+    const obj = value as Record<string, unknown>;
+    const sorted = Object.create(null) as Record<string, unknown>;
+    for (const key of Object.keys(obj).sort()) {
+      const entry = obj[key];
       if (entry !== undefined) {
-        sorted[key] = sortCanonical(entry);
+        Object.defineProperty(sorted, key, {
+          value: sortCanonical(entry, seen),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
     }
     return sorted;
+  } finally {
+    seen.delete(value);
   }
-  return value;
 }
 
 export function canonicalizeJson(value: unknown): string {

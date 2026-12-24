@@ -75,12 +75,24 @@ export function normalizeBrPhoneDigits(rawPhone: string): string {
   const trimmed = rawPhone.trim();
   const digits = trimmed.replace(/\D/g, '');
   if (!digits) return '';
+
+  const brWithZeroMatch = /^550([1-9]{2}\d{8,9})$/.exec(digits);
+  if (brWithZeroMatch) {
+    return `55${brWithZeroMatch[1]}`;
+  }
+
   if (trimmed.startsWith('+')) {
     return digits;
   }
-  if (digits.startsWith('55') && digits.length >= 12) {
+  if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) {
     return digits;
   }
+
+  const cspMatch = /^0([1-9]{2})([1-9]{2}\d{8,9})$/.exec(digits);
+  if (cspMatch) {
+    return `55${cspMatch[2]}`;
+  }
+
   const withoutLeadingZero =
     digits.startsWith('0') && (digits.length === 11 || digits.length === 12)
       ? digits.slice(1)
@@ -160,7 +172,12 @@ export function normalizeAndHashCapiUserData(raw: CapiUserDataInput): HashUserDa
   if (raw.fbc?.trim()) {
     userData.fbc = raw.fbc.trim();
   }
-  if (raw.lead_id !== undefined && String(raw.lead_id).trim().length > 0) {
+  if (typeof raw.lead_id === 'string') {
+    const trimmedLeadId = raw.lead_id.trim();
+    if (trimmedLeadId.length > 0) {
+      userData.lead_id = trimmedLeadId;
+    }
+  } else if (typeof raw.lead_id === 'number' && Number.isFinite(raw.lead_id)) {
     userData.lead_id = raw.lead_id;
   }
 

@@ -9,6 +9,7 @@ const envSchema = z.object({
   DEDUP_TTL_SECONDS: z.coerce.number().int().positive().default(172_800),
   DEDUP_LEASE_TTL_SECONDS: z.coerce.number().int().positive().default(30),
   ALLOWED_ORIGINS: z.string().optional().default(''),
+  ALLOWED_PIXEL_IDS: z.string().optional().default(''),
   META_CAPI_ACCESS_TOKEN: z.string().trim().optional(),
   META_CAPI_API_VERSION: z.string().trim().regex(/^v\d+\.\d+$/).default('v24.0'),
   ALLOW_UNSAFE_MULTI_REPLICA: z.string().optional().default('false'),
@@ -24,6 +25,7 @@ export interface GatewayConfig {
   readonly dedupTtlSeconds: number;
   readonly dedupLeaseTtlSeconds: number;
   readonly allowedWebOrigins: readonly string[];
+  readonly allowedPixelIds: readonly string[];
   readonly metaCapiAccessToken?: string;
   readonly metaCapiApiVersion: string;
   readonly allowUnsafeMultiReplica: boolean;
@@ -46,6 +48,10 @@ export function parseGatewayConfig(rawEnv: NodeJS.ProcessEnv = process.env): Gat
     .map((origin) => origin.trim())
     .filter(Boolean);
 
+  const allowedPixelIds = parsed.ALLOWED_PIXEL_IDS.split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+
   const allowUnsafeMultiReplica =
     parsed.ALLOW_UNSAFE_MULTI_REPLICA === 'true' || parsed.ALLOW_UNSAFE_MULTI_REPLICA === '1';
 
@@ -64,6 +70,7 @@ export function parseGatewayConfig(rawEnv: NodeJS.ProcessEnv = process.env): Gat
     dedupTtlSeconds: parsed.DEDUP_TTL_SECONDS,
     dedupLeaseTtlSeconds: parsed.DEDUP_LEASE_TTL_SECONDS,
     allowedWebOrigins: Object.freeze(allowedWebOrigins),
+    allowedPixelIds: Object.freeze(allowedPixelIds),
     metaCapiAccessToken,
     metaCapiApiVersion: parsed.META_CAPI_API_VERSION,
     allowUnsafeMultiReplica,

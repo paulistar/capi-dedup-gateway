@@ -70,7 +70,7 @@ export interface EmqEvaluation {
 function hasFieldValue(userData: Record<string, unknown>, field: string): boolean {
   const val = userData[field];
   if (Array.isArray(val)) {
-    return val.length > 0;
+    return val.some((item) => typeof item === 'string' && item.trim().length > 0);
   }
   if (typeof val === 'string') {
     return val.trim().length > 0;

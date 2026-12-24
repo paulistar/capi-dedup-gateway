@@ -28,15 +28,21 @@ export function signHmacPayload(
 
 function parseTimestampSeconds(raw: string): number | null {
   const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
+  if (!/^\d+$/.test(trimmed) || /^0\d/.test(trimmed)) {
     return null;
   }
   const num = Number(trimmed);
   if (!Number.isSafeInteger(num) || num <= 0) {
     return null;
   }
-  // Support both unix seconds (10 digits) and unix milliseconds (13 digits)
-  return trimmed.length >= 13 ? Math.floor(num / 1000) : num;
+  // Support only unix seconds (10 digits) and unix milliseconds (13 digits)
+  if (trimmed.length === 10) {
+    return num;
+  }
+  if (trimmed.length === 13) {
+    return Math.floor(num / 1000);
+  }
+  return null;
 }
 
 function normalizeSignatureHex(rawSignature: string): string | null {
@@ -67,7 +73,11 @@ export function verifyHmacSignature(options: HmacVerificationOptions): HmacVerif
     return { valid: false, reason: 'INVALID_TIMESTAMP' };
   }
 
-  if (Math.abs(nowSeconds - parsedTs) > windowSeconds) {
+  if (!Number.isFinite(windowSeconds) || windowSeconds < 0 || !Number.isFinite(nowSeconds)) {
+    return { valid: false, reason: 'INVALID_TIMESTAMP' };
+  }
+
+  if (!(Math.abs(nowSeconds - parsedTs) <= windowSeconds)) {
     return { valid: false, reason: 'TIMESTAMP_EXPIRED' };
   }
 

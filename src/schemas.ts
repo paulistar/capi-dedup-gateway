@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
-const stringOrStringArray = z.union([z.string(), z.array(z.string())]).optional();
+const stringOrStringArray = z
+  .union([z.string().max(320), z.array(z.string().max(320)).max(25)])
+  .optional();
 
 export const capiUserDataSchema = z
   .object({
@@ -38,30 +40,54 @@ export const orderEvidenceSchema = z.object({
   mandateId: z.string().trim().max(128).optional(),
 });
 
-export const offlineConversionSchema = z.object({
-  pixelId: z
-    .string()
-    .trim()
-    .regex(/^[A-Za-z0-9_-]{3,40}$/, 'Invalid pixelId format.'),
-  eventName: z.string().trim().min(1).max(64),
-  eventId: z.string().trim().min(1).max(128),
-  eventTime: z.number().int().positive().optional(),
-  actionSource: z
-    .enum(['system_generated', 'website', 'physical_store', 'phone_call', 'chat', 'other'])
-    .default('system_generated'),
-  consentGranted: z.boolean().default(true),
-  userData: capiUserDataSchema,
-  customData: z
-    .object({
-      value: z.number().nonnegative().optional(),
-      currency: z.string().trim().length(3).toUpperCase().optional(),
-      orderId: z.string().trim().max(128).optional(),
-      leadStatus: z.string().trim().max(64).optional(),
-    })
-    .catchall(z.unknown())
-    .optional(),
-  orderEvidence: orderEvidenceSchema.optional(),
-});
+export const offlineConversionSchema = z
+  .object({
+    pixelId: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9_-]{3,40}$/, 'Invalid pixelId format.'),
+    eventName: z.string().trim().min(1).max(64),
+    eventId: z.string().trim().min(1).max(128),
+    eventTime: z.number().int().positive().optional(),
+    actionSource: z
+      .enum(['system_generated', 'website', 'physical_store', 'phone_call', 'chat', 'other'])
+      .default('system_generated'),
+    eventSourceUrl: z
+      .string()
+      .trim()
+      .url()
+      .max(2000)
+      .refine((val) => {
+        try {
+          const parsed = new URL(val);
+          return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+        } catch {
+          return false;
+        }
+      }, 'eventSourceUrl must use http:// or https://.')
+      .optional(),
+    consentGranted: z.boolean().default(true),
+    userData: capiUserDataSchema,
+    customData: z
+      .object({
+        value: z.number().nonnegative().optional(),
+        currency: z.string().trim().length(3).toUpperCase().optional(),
+        orderId: z.string().trim().max(128).optional(),
+        leadStatus: z.string().trim().max(64).optional(),
+      })
+      .catchall(z.unknown())
+      .optional(),
+    orderEvidence: orderEvidenceSchema.optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.actionSource === 'website' && !data.eventSourceUrl) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['eventSourceUrl'],
+        message: 'eventSourceUrl is required when actionSource is website.',
+      });
+    }
+  });
 
 export const emqEvaluateSchema = z.object({
   userData: capiUserDataSchema,
@@ -96,7 +122,7 @@ export const snippetGeneratorSchema = z
   .superRefine((data, ctx) => {
     if (data.mode === 'GTM' && !data.gtmContainerId) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['gtmContainerId'],
         message: 'gtmContainerId is required when mode is GTM.',
       });

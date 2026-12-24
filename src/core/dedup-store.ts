@@ -43,7 +43,10 @@ export interface DedupStore {
 }
 
 export function buildCompositeDedupKey(key: DedupKey): string {
-  return `capi:dedup:${key.pixelId.trim()}:${key.eventName.trim()}:${key.eventId.trim()}`;
+  const p = key.pixelId.trim();
+  const n = key.eventName.trim();
+  const id = key.eventId.trim();
+  return `capi:dedup:${p.length}:${p}:${n.length}:${n}:${id.length}:${id}`;
 }
 
 export class MultiReplicaInMemoryDedupError extends Error {
@@ -76,10 +79,14 @@ export function assertSingleReplicaEnvironment(
     }
   }
 
-  if (env.KUBERNETES_SERVICE_HOST && env.POD_ORDINAL !== undefined) {
-    const ordinal = Number(env.POD_ORDINAL);
-    if (Number.isFinite(ordinal) && ordinal > 0) {
-      throw new MultiReplicaInMemoryDedupError(`KUBERNETES_POD_ORDINAL=${env.POD_ORDINAL}`);
+  if (env.KUBERNETES_SERVICE_HOST) {
+    if (env.POD_ORDINAL !== undefined) {
+      const ordinal = Number(env.POD_ORDINAL);
+      if (Number.isFinite(ordinal) && ordinal > 0) {
+        throw new MultiReplicaInMemoryDedupError(`KUBERNETES_POD_ORDINAL=${env.POD_ORDINAL}`);
+      }
+    } else if (env.REPLICA_COUNT !== '1') {
+      throw new MultiReplicaInMemoryDedupError('KUBERNETES_SERVICE_HOST_WITHOUT_REPLICA_COUNT_1');
     }
   }
 }
@@ -296,19 +303,34 @@ interface RedisStoredPayload {
 const LUA_COMMIT_SENT = `
 local raw = redis.call("GET", KEYS[1])
 if not raw then return 0 end
-local decoded = cjson.decode(raw)
+local ok, decoded = pcall(cjson.decode, raw)
+if not ok or type(decoded) ~= "table" then return 0 end
 if decoded.state ~= "PROCESSING" or decoded.leaseToken ~= ARGV[1] then return 0 end
-redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
+local firstSeenAt = decoded.firstSeenAt or tonumber(ARGV[4])
+local nextPayload = cjson.encode({
+  state = "SENT",
+  firstSeenAt = firstSeenAt,
+  expiresAt = tonumber(ARGV[3])
+})
+redis.call("SET", KEYS[1], nextPayload, "EX", tonumber(ARGV[2]))
 return 1
 `;
 
 const LUA_RELEASE_LEASE = `
 local raw = redis.call("GET", KEYS[1])
 if not raw then return 0 end
-local decoded = cjson.decode(raw)
+local ok, decoded = pcall(cjson.decode, raw)
+if not ok or type(decoded) ~= "table" then return 0 end
 if decoded.state ~= "PROCESSING" or decoded.leaseToken ~= ARGV[1] then return 0 end
 return redis.call("DEL", KEYS[1])
 `;
+
+function sanitizeRedisTtl(ttl: number): number {
+  if (!Number.isFinite(ttl)) {
+    throw new Error('INVALID_REDIS_TTL');
+  }
+  return Math.max(1, Math.floor(ttl));
+}
 
 function parseRedisPayload(raw: string | null): RedisStoredPayload | null {
   if (!raw) return null;
@@ -351,7 +373,7 @@ export class RedisDedupStore implements DedupStore {
 
   async checkAndMark(key: DedupKey, ttlSeconds?: number): Promise<DedupResult> {
     const compositeKey = buildCompositeDedupKey(key);
-    const ttl = ttlSeconds ?? this.defaultTtlSeconds;
+    const ttl = sanitizeRedisTtl(ttlSeconds ?? this.defaultTtlSeconds);
     const currentMs = this.now();
     const expiresAt = currentMs + ttl * 1000;
     const payload: RedisStoredPayload = {
@@ -382,7 +404,7 @@ export class RedisDedupStore implements DedupStore {
 
   async acquireLease(key: DedupKey, leaseTtlSeconds?: number): Promise<DedupLeaseResult> {
     const compositeKey = buildCompositeDedupKey(key);
-    const ttl = leaseTtlSeconds ?? this.defaultLeaseTtlSeconds;
+    const ttl = sanitizeRedisTtl(leaseTtlSeconds ?? this.defaultLeaseTtlSeconds);
     const currentMs = this.now();
     const expiresAt = currentMs + ttl * 1000;
     const leaseToken = randomUUID();
@@ -418,16 +440,9 @@ export class RedisDedupStore implements DedupStore {
 
   async commitSent(key: DedupKey, leaseToken: string, sentTtlSeconds?: number): Promise<boolean> {
     const compositeKey = buildCompositeDedupKey(key);
-    const ttl = sentTtlSeconds ?? this.defaultTtlSeconds;
+    const ttl = sanitizeRedisTtl(sentTtlSeconds ?? this.defaultTtlSeconds);
     const currentMs = this.now();
     const expiresAt = currentMs + ttl * 1000;
-
-    const existing = this.client.get ? parseRedisPayload(await this.client.get(compositeKey)) : null;
-    const nextPayload: RedisStoredPayload = {
-      state: 'SENT',
-      firstSeenAt: existing?.firstSeenAt ?? currentMs,
-      expiresAt,
-    };
 
     if (this.client.eval) {
       const res = await this.client.eval(
@@ -435,8 +450,9 @@ export class RedisDedupStore implements DedupStore {
         1,
         compositeKey,
         leaseToken,
-        JSON.stringify(nextPayload),
-        String(ttl)
+        String(ttl),
+        String(expiresAt),
+        String(currentMs)
       );
       const committed = Number(res) === 1;
       if (committed) this.acceptedCount += 1;
@@ -447,10 +463,16 @@ export class RedisDedupStore implements DedupStore {
       throw new Error('RedisLikeClient must implement eval or (get and del) for commitSent.');
     }
 
+    const existing = parseRedisPayload(await this.client.get(compositeKey));
     if (!existing || existing.state !== 'PROCESSING' || existing.leaseToken !== leaseToken) {
       return false;
     }
 
+    const nextPayload: RedisStoredPayload = {
+      state: 'SENT',
+      firstSeenAt: existing.firstSeenAt,
+      expiresAt,
+    };
     await this.client.del(compositeKey);
     const setRes = await this.client.set(compositeKey, JSON.stringify(nextPayload), 'EX', ttl, 'NX');
     if (setRes === null) return false;
@@ -613,12 +635,17 @@ export class PostgresUniqueDedupStore implements DedupStore {
 
     if (res.rows.length === 0) {
       this.droppedCount += 1;
+      const existingRes = await this.db.query<LedgerRow>(
+        `SELECT state, first_seen_at, expires_at FROM capi_dedup_ledger WHERE pixel_id = $1 AND event_name = $2 AND event_id = $3 LIMIT 1`,
+        [key.pixelId.trim(), key.eventName.trim(), key.eventId.trim()]
+      );
+      const existingRow = existingRes.rows[0];
       return {
         status: 'DEDUP_DROPPED',
-        state: 'SENT',
+        state: existingRow?.state ?? 'SENT',
         key: compositeKey,
-        firstSeenAt: currentMs,
-        expiresAt: expiresMs,
+        firstSeenAt: existingRow ? new Date(existingRow.first_seen_at).getTime() : currentMs,
+        expiresAt: existingRow ? new Date(existingRow.expires_at).getTime() : expiresMs,
       };
     }
 
@@ -710,13 +737,18 @@ export interface TieredDedupStoreOptions {
   fastPath: DedupStore;
   durableStore: DedupStore;
   durableEvents?: string[];
+  now?: () => number;
 }
 
 export class TieredDedupStore implements DedupStore {
   private readonly fastPath: DedupStore;
   private readonly durableStore: DedupStore;
   private readonly durableEvents: Set<string> | null;
-  private readonly tokenMap = new Map<string, { fastToken?: string; durableToken?: string }>();
+  private readonly now: () => number;
+  private readonly tokenMap = new Map<
+    string,
+    { fastToken?: string; durableToken?: string; expiresAt: number }
+  >();
 
   constructor(options: TieredDedupStoreOptions) {
     this.fastPath = options.fastPath;
@@ -724,6 +756,16 @@ export class TieredDedupStore implements DedupStore {
     this.durableEvents = options.durableEvents
       ? new Set(options.durableEvents.map((e) => e.trim().toLowerCase()))
       : null;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  private pruneExpiredTokens(currentMs: number): void {
+    if (this.tokenMap.size <= 1_000) return;
+    for (const [token, entry] of this.tokenMap) {
+      if (entry.expiresAt <= currentMs) {
+        this.tokenMap.delete(token);
+      }
+    }
   }
 
   private requiresDurable(eventName: string): boolean {
@@ -732,12 +774,12 @@ export class TieredDedupStore implements DedupStore {
   }
 
   async checkAndMark(key: DedupKey, ttlSeconds?: number): Promise<DedupResult> {
-    const fast = await this.fastPath.checkAndMark(key, ttlSeconds);
-    if (fast.status === 'DEDUP_DROPPED') {
-      return fast;
+    if (!this.requiresDurable(key.eventName)) {
+      return this.fastPath.checkAndMark(key, ttlSeconds);
     }
 
-    if (!this.requiresDurable(key.eventName)) {
+    const fast = await this.fastPath.checkAndMark(key, ttlSeconds);
+    if (fast.status === 'DEDUP_DROPPED') {
       return fast;
     }
 
@@ -745,6 +787,9 @@ export class TieredDedupStore implements DedupStore {
   }
 
   async acquireLease(key: DedupKey, leaseTtlSeconds?: number): Promise<DedupLeaseResult> {
+    const currentMs = this.now();
+    this.pruneExpiredTokens(currentMs);
+
     const fast = await this.fastPath.acquireLease(key, leaseTtlSeconds);
     if (fast.status === 'DEDUP_DROPPED') {
       return fast;
@@ -752,15 +797,24 @@ export class TieredDedupStore implements DedupStore {
 
     if (!this.requiresDurable(key.eventName)) {
       const token = fast.leaseToken ?? randomUUID();
-      this.tokenMap.set(token, { fastToken: fast.leaseToken });
+      this.tokenMap.set(token, { fastToken: fast.leaseToken, expiresAt: fast.expiresAt });
       return { ...fast, leaseToken: token };
     }
 
-    const durable = await this.durableStore.acquireLease(key, leaseTtlSeconds);
+    let durable: DedupLeaseResult;
+    try {
+      durable = await this.durableStore.acquireLease(key, leaseTtlSeconds);
+    } catch (err) {
+      if (fast.leaseToken) {
+        await this.fastPath.releaseLease(key, fast.leaseToken).catch(() => {});
+      }
+      throw err;
+    }
+
     if (durable.status === 'DEDUP_DROPPED') {
       if (fast.leaseToken) {
         if (durable.state === 'SENT') {
-          const remainingTtlSeconds = Math.max(1, Math.floor((durable.expiresAt - Date.now()) / 1000));
+          const remainingTtlSeconds = Math.max(1, Math.floor((durable.expiresAt - currentMs) / 1000));
           await this.fastPath.commitSent(key, fast.leaseToken, remainingTtlSeconds);
         } else {
           await this.fastPath.releaseLease(key, fast.leaseToken);
@@ -773,6 +827,7 @@ export class TieredDedupStore implements DedupStore {
     this.tokenMap.set(compositeToken, {
       fastToken: fast.leaseToken,
       durableToken: durable.leaseToken,
+      expiresAt: durable.expiresAt,
     });
     return { ...durable, leaseToken: compositeToken };
   }

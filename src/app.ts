@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { type DedupStore, InMemoryDedupStore } from './core/dedup-store.js';
 import { evaluateEmq } from './core/emq.js';
 import { normalizeAndHashCapiUserData } from './core/hasher.js';
@@ -24,6 +25,7 @@ export interface CreateAppOptions {
   hmacWindowSeconds?: number;
   dedupStore?: DedupStore;
   allowedWebOrigins?: string[];
+  allowedPixelIds?: string[];
   maxBodyBytes?: number;
   nowSeconds?: () => number;
   capiDispatcher?: CapiDispatcher;
@@ -134,6 +136,7 @@ async function processConversionEvent(
     eventName: payload.eventName,
     eventId: payload.eventId,
     actionSource: payload.actionSource,
+    ...(payload.eventSourceUrl ? { eventSourceUrl: payload.eventSourceUrl } : {}),
     eventTime: payload.eventTime ?? currentNow,
     userData,
     customData: payload.customData ?? {},
@@ -162,14 +165,15 @@ async function processConversionEvent(
   }
 
   if (dispatchResult.ok) {
+    let committed = true;
     if (lease.leaseToken) {
-      await dedupStore.commitSent(dedupKey, lease.leaseToken);
+      committed = await dedupStore.commitSent(dedupKey, lease.leaseToken);
     }
     return {
       statusCode: 200 as const,
       body: {
         status: 'ACCEPTED' as const,
-        dedupState: 'SENT' as const,
+        dedupState: committed ? ('SENT' as const) : ('LEASE_EXPIRED' as const),
         forwarded: true,
         dedupKey: lease.key,
         firstSeenAt: lease.firstSeenAt,
@@ -234,7 +238,15 @@ export function createApp(options: CreateAppOptions): Hono {
   const hmacWindowSeconds = options.hmacWindowSeconds ?? 300;
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const allowedWebOrigins = (options.allowedWebOrigins ?? []).map((o) => o.trim()).filter(Boolean);
+  const allowedPixelIds = new Set(
+    (options.allowedPixelIds ?? []).map((id) => id.trim()).filter(Boolean)
+  );
   const nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
+
+  const enforceBodyLimit = bodyLimit({
+    maxSize: maxBodyBytes,
+    onError: (c) => c.json({ error: 'Payload Too Large' }, 413),
+  });
 
   app.get('/health', async (c) => {
     const stats = await dedupStore.stats();
@@ -245,10 +257,15 @@ export function createApp(options: CreateAppOptions): Hono {
     });
   });
 
-  app.post('/api/v1/offline-conversion', async (c) => {
+  app.post('/api/v1/offline-conversion', enforceBodyLimit, async (c) => {
     const rawBody = await c.req.text();
     if (Buffer.byteLength(rawBody, 'utf8') > maxBodyBytes) {
       return c.json({ error: 'Payload Too Large' }, 413);
+    }
+
+    const currentNow = nowSeconds();
+    if (!Number.isFinite(currentNow)) {
+      return c.json({ error: 'Internal clock error' }, 500);
     }
 
     const signatureHeader = c.req.header('x-signature');
@@ -260,7 +277,7 @@ export function createApp(options: CreateAppOptions): Hono {
       signatureHeader,
       rawBody,
       windowSeconds: hmacWindowSeconds,
-      nowSeconds: nowSeconds(),
+      nowSeconds: currentNow,
     });
 
     if (!authResult.valid) {
@@ -291,7 +308,11 @@ export function createApp(options: CreateAppOptions): Hono {
       );
     }
 
-    const outcome = await processConversionEvent(validation.data, dedupStore, nowSeconds(), {
+    if (allowedPixelIds.size > 0 && !allowedPixelIds.has(validation.data.pixelId)) {
+      return c.json({ error: 'Forbidden', reason: 'PIXEL_NOT_ALLOWED' }, 403);
+    }
+
+    const outcome = await processConversionEvent(validation.data, dedupStore, currentNow, {
       capiDispatcher: options.capiDispatcher,
       leaseTtlSeconds: options.leaseTtlSeconds,
     });
@@ -315,7 +336,7 @@ export function createApp(options: CreateAppOptions): Hono {
     return c.body(null, 204);
   });
 
-  app.post('/api/v1/web-events', async (c) => {
+  app.post('/api/v1/web-events', enforceBodyLimit, async (c) => {
     const origin = c.req.header('origin');
     if (!isAllowedWebOrigin(origin)) {
       return c.json({ error: 'Forbidden', reason: 'ORIGIN_NOT_ALLOWED' }, 403);
@@ -326,6 +347,11 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: 'Payload Too Large' }, 413);
     }
 
+    const currentNow = nowSeconds();
+    if (!Number.isFinite(currentNow)) {
+      return c.json({ error: 'Internal clock error' }, 500);
+    }
+
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(rawBody);
@@ -333,7 +359,12 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: 'Invalid JSON payload' }, 400);
     }
 
-    const validation = offlineConversionSchema.safeParse(parsedJson);
+    const webInput =
+      parsedJson !== null && typeof parsedJson === 'object' && !Array.isArray(parsedJson)
+        ? { ...(parsedJson as Record<string, unknown>), actionSource: 'website' }
+        : parsedJson;
+
+    const validation = offlineConversionSchema.safeParse(webInput);
     if (!validation.success) {
       return c.json(
         {
@@ -344,16 +375,31 @@ export function createApp(options: CreateAppOptions): Hono {
       );
     }
 
-    const outcome = await processConversionEvent(validation.data, dedupStore, nowSeconds(), {
+    if (allowedPixelIds.size > 0 && !allowedPixelIds.has(validation.data.pixelId)) {
+      return c.json({ error: 'Forbidden', reason: 'PIXEL_NOT_ALLOWED' }, 403);
+    }
+
+    const outcome = await processConversionEvent(validation.data, dedupStore, currentNow, {
       capiDispatcher: options.capiDispatcher,
       leaseTtlSeconds: options.leaseTtlSeconds,
     });
     c.header('Access-Control-Allow-Origin', origin);
     c.header('Vary', 'Origin');
+
+    if (outcome.statusCode === 200) {
+      return c.json(
+        {
+          status: outcome.body.status,
+          forwarded: outcome.body.forwarded,
+          eventId: outcome.body.eventId,
+        },
+        200
+      );
+    }
     return c.json(outcome.body, outcome.statusCode);
   });
 
-  app.post('/api/v1/emq/evaluate', async (c) => {
+  app.post('/api/v1/emq/evaluate', enforceBodyLimit, async (c) => {
     let body: unknown;
     try {
       body = await c.req.json();
@@ -376,7 +422,7 @@ export function createApp(options: CreateAppOptions): Hono {
     });
   });
 
-  app.post('/api/v1/snippet/generate', async (c) => {
+  app.post('/api/v1/snippet/generate', enforceBodyLimit, async (c) => {
     let body: unknown;
     try {
       body = await c.req.json();

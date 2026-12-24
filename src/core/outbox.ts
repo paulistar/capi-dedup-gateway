@@ -74,7 +74,10 @@ export class InMemoryTransactionalOutbox implements TransactionalOutboxStore {
   constructor(private readonly now: () => number = () => Date.now()) {}
 
   private compositeKey(pixelId: string, eventName: string, eventId: string): string {
-    return `${pixelId.trim()}:${eventName.trim()}:${eventId.trim()}`;
+    const p = pixelId.trim();
+    const n = eventName.trim();
+    const id = eventId.trim();
+    return `${p.length}:${p}:${n.length}:${n}:${id.length}:${id}`;
   }
 
   async enqueue(input: OutboxEnqueueInput): Promise<{ enqueued: boolean; record?: OutboxRecord }> {
@@ -133,6 +136,7 @@ export class InMemoryTransactionalOutbox implements TransactionalOutboxStore {
   ): Promise<OutboxStatus> {
     const rec = this.records.get(id);
     if (!rec) return 'DEAD_LETTER';
+    if (rec.status !== 'PROCESSING') return rec.status;
     const maxAttempts = options.maxAttempts ?? 5;
     const retryable = options.retryable ?? true;
 
@@ -250,10 +254,11 @@ export class PostgresTransactionalOutbox implements TransactionalOutboxStore {
     const maxAttempts = options.maxAttempts ?? 5;
     const retryable = options.retryable ?? true;
     const nowMs = this.now();
-    const delayMs = options.delayMs ?? 1_000;
-    const nextIso = new Date(nowMs + delayMs).toISOString();
+    const explicitDelayMs = options.delayMs;
 
-    const sql = `
+    const sql =
+      explicitDelayMs !== undefined
+        ? `
       UPDATE capi_outbox
       SET status = CASE
             WHEN $2 = false OR attempts >= $3 THEN 'DEAD_LETTER'
@@ -261,16 +266,25 @@ export class PostgresTransactionalOutbox implements TransactionalOutboxStore {
           END,
           last_error = $4,
           next_attempt_at = $5
-      WHERE id = $1
+      WHERE id = $1 AND status = 'PROCESSING'
+      RETURNING status
+    `
+        : `
+      UPDATE capi_outbox
+      SET status = CASE
+            WHEN $2 = false OR attempts >= $3 THEN 'DEAD_LETTER'
+            ELSE 'PENDING'
+          END,
+          last_error = $4,
+          next_attempt_at = $5::timestamptz + (LEAST(300000, 1000 * POWER(2, GREATEST(attempts - 1, 0))) * INTERVAL '1 millisecond')
+      WHERE id = $1 AND status = 'PROCESSING'
       RETURNING status
     `;
-    const res = await this.db.query<{ status: OutboxStatus }>(sql, [
-      id,
-      retryable,
-      maxAttempts,
-      errorMessage,
-      nextIso,
-    ]);
+    const params =
+      explicitDelayMs !== undefined
+        ? [id, retryable, maxAttempts, errorMessage, new Date(nowMs + explicitDelayMs).toISOString()]
+        : [id, retryable, maxAttempts, errorMessage, new Date(nowMs).toISOString()];
+    const res = await this.db.query<{ status: OutboxStatus }>(sql, params);
     return res.rows[0]?.status ?? 'DEAD_LETTER';
   }
 }
