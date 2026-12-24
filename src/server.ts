@@ -14,7 +14,10 @@ export function createMetaGraphCapiDispatcher(options: {
 
   return async (eventPayload) => {
     const pixelId = String(eventPayload.pixelId ?? '').trim();
-    const endpoint = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(pixelId)}/events?access_token=${encodeURIComponent(options.accessToken)}`;
+    if (!pixelId) {
+      return { ok: false, status: 400, retryable: false };
+    }
+    const endpoint = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(pixelId)}/events`;
 
     const body = {
       data: [
@@ -31,7 +34,10 @@ export function createMetaGraphCapiDispatcher(options: {
 
     const response = await fetchImpl(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${options.accessToken}`,
+      },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(8_000),
     });

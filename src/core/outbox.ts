@@ -100,15 +100,18 @@ export class InMemoryTransactionalOutbox implements TransactionalOutboxStore {
     return { enqueued: true, record };
   }
 
-  async claimBatch(limit = 20): Promise<OutboxRecord[]> {
+  async claimBatch(limit = 20, leaseMs = 60_000): Promise<OutboxRecord[]> {
     const nowMs = this.now();
     const claimed: OutboxRecord[] = [];
 
     for (const rec of this.records.values()) {
       if (claimed.length >= limit) break;
-      if (rec.status === 'PENDING' && rec.nextAttemptAtMs <= nowMs) {
+      const isDuePending = rec.status === 'PENDING' && rec.nextAttemptAtMs <= nowMs;
+      const isExpiredLease = rec.status === 'PROCESSING' && rec.nextAttemptAtMs <= nowMs;
+      if (isDuePending || isExpiredLease) {
         rec.status = 'PROCESSING';
         rec.attempts += 1;
+        rec.nextAttemptAtMs = nowMs + leaseMs;
         claimed.push({ ...rec });
       }
     }
@@ -205,25 +208,28 @@ export class PostgresTransactionalOutbox implements TransactionalOutboxStore {
     return { enqueued: true, record: mapOutboxRow(res.rows[0]) };
   }
 
-  async claimBatch(limit = 20): Promise<OutboxRecord[]> {
-    const nowIso = new Date(this.now()).toISOString();
+  async claimBatch(limit = 20, leaseMs = 60_000): Promise<OutboxRecord[]> {
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const leaseUntilIso = new Date(nowMs + leaseMs).toISOString();
     const sql = `
       WITH candidate AS (
         SELECT id
         FROM capi_outbox
-        WHERE status = 'PENDING' AND next_attempt_at <= $1
+        WHERE status IN ('PENDING', 'PROCESSING') AND next_attempt_at <= $1
         ORDER BY created_at ASC
         FOR UPDATE SKIP LOCKED
         LIMIT $2
       )
       UPDATE capi_outbox o
       SET status = 'PROCESSING',
-          attempts = o.attempts + 1
+          attempts = o.attempts + 1,
+          next_attempt_at = $3
       FROM candidate c
       WHERE o.id = c.id
       RETURNING o.*
     `;
-    const res = await this.db.query<PostgresOutboxRow>(sql, [nowIso, limit]);
+    const res = await this.db.query<PostgresOutboxRow>(sql, [nowIso, limit, leaseUntilIso]);
     return res.rows.map(mapOutboxRow);
   }
 

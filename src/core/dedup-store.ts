@@ -815,11 +815,7 @@ export class TieredDedupStore implements DedupStore {
   async has(key: DedupKey): Promise<boolean> {
     if (await this.fastPath.has(key)) return true;
     if (!this.requiresDurable(key.eventName)) return false;
-    const existsInDurable = await this.durableStore.has(key);
-    if (existsInDurable) {
-      await this.fastPath.checkAndMark(key);
-    }
-    return existsInDurable;
+    return this.durableStore.has(key);
   }
 
   async clear(): Promise<void> {

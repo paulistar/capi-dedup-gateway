@@ -148,11 +148,33 @@ describe('Transactional Outbox, Config & Tiered Backfill', () => {
     const lease = await tiered.acquireLease(key);
     expect(await tiered.commitSent(key, lease.leaseToken!)).toBe(true);
 
-    // Wipe fastPath cache and check has() backfills fastPath
+    // Wipe fastPath cache: durableStore blocks replay via acquireLease and safely backfills fastPath with remaining TTL
     await fastPath.clear();
     expect(await fastPath.has(key)).toBe(false);
-    expect(await tiered.has(key)).toBe(true);
+    const replay = await tiered.acquireLease(key);
+    expect(replay.status).toBe('DEDUP_DROPPED');
     expect(await fastPath.has(key)).toBe(true);
+  });
+
+  it('reclaims stale PROCESSING outbox records after visibility lease expires', async () => {
+    let clock = 1_700_000_000_000;
+    const outbox = new InMemoryTransactionalOutbox(() => clock);
+    await outbox.enqueue({
+      pixelId: 'px_crash',
+      eventName: 'Purchase',
+      eventId: 'ord_crash_1',
+      payload: { pixelId: 'px_crash' },
+    });
+
+    const firstClaim = await outbox.claimBatch(10, 30_000);
+    expect(firstClaim).toHaveLength(1);
+    expect(await outbox.claimBatch(10, 30_000)).toHaveLength(0);
+
+    // Simulate worker crash; after 30s visibility lease expires, another worker reclaims it
+    clock += 31_000;
+    const reclaimed = await outbox.claimBatch(10, 30_000);
+    expect(reclaimed).toHaveLength(1);
+    expect(reclaimed[0].attempts).toBe(2);
   });
 
   it('validates typed gateway config and builds Meta Graph API dispatcher', async () => {
@@ -170,10 +192,12 @@ describe('Transactional Outbox, Config & Tiered Backfill', () => {
     expect(cfg.dedupLeaseTtlSeconds).toBe(30);
 
     let capturedUrl = '';
+    let capturedAuth = '';
     const dispatcher = createMetaGraphCapiDispatcher({
       accessToken: 'meta_tok_test',
-      fetchFn: async (input) => {
+      fetchFn: async (input, init) => {
         capturedUrl = String(input);
+        capturedAuth = String((init?.headers as Record<string, string>)?.Authorization ?? '');
         return new Response(JSON.stringify({ events_received: 1 }), { status: 200 });
       },
     });
@@ -187,6 +211,7 @@ describe('Transactional Outbox, Config & Tiered Backfill', () => {
       customData: {},
     });
     expect(dispatchRes.ok).toBe(true);
-    expect(capturedUrl).toContain('graph.facebook.com/v24.0/12345/events');
+    expect(capturedUrl).toBe('https://graph.facebook.com/v24.0/12345/events');
+    expect(capturedAuth).toBe('Bearer meta_tok_test');
   });
 });
