@@ -4,6 +4,7 @@ export {
   type CapiDispatchResult,
   type CreateAppOptions,
 } from './app.js';
+export { parseGatewayConfig, type GatewayConfig } from './config/env.js';
 export {
   assertSingleReplicaEnvironment,
   buildCompositeDedupKey,
@@ -51,6 +52,18 @@ export {
   type OrderEvidenceSnapshot,
 } from './core/order-evidence.js';
 export {
+  CAPI_OUTBOX_MIGRATION_SQL,
+  computeExponentialBackoffMs,
+  drainOutboxBatch,
+  InMemoryTransactionalOutbox,
+  PostgresTransactionalOutbox,
+  type DrainOutboxSummary,
+  type OutboxEnqueueInput,
+  type OutboxRecord,
+  type OutboxStatus,
+  type TransactionalOutboxStore,
+} from './core/outbox.js';
+export {
   buildConsentSnippet,
   type BuildSnippetInput,
 } from './core/snippet-generator.js';
@@ -60,3 +73,4 @@ export {
   type HmacVerificationOptions,
   type HmacVerificationResult,
 } from './security/hmac.js';
+export { createMetaGraphCapiDispatcher } from './server.js';

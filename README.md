@@ -28,7 +28,9 @@ flowchart LR
 - **Two-State Lease & Tiered Deduplication Store**:
   - Composite key `(pixelId, eventName, eventId)` with configurable TTL (default 48h).
   - Supports two-state `PROCESSING -> SENT` leases (`acquireLease`, `commitSent`, `releaseLease`) with fencing tokens so transient Meta CAPI `5xx` or timeouts never poison the deduplication key for 48h.
-  - Includes `InMemoryDedupStore` (with a fail-loud multi-replica production guard), `RedisDedupStore` (`SET ... EX ... NX` + Lua lease scripts), `PostgresUniqueDedupStore` (`UNIQUE (pixel_id, event_name, event_id)`), and `TieredDedupStore` so Redis restarts or evictions never duplicate revenue (`Purchase`) events.
+  - Includes `InMemoryDedupStore` (with a fail-loud multi-replica production guard), `RedisDedupStore` (`SET ... EX ... NX` + Lua lease scripts), `PostgresUniqueDedupStore` (`UNIQUE (pixel_id, event_name, event_id)`), and `TieredDedupStore` (with automatic fast-path cache rehydration) so Redis restarts or evictions never duplicate revenue (`Purchase`) events.
+- **Transactional Outbox (`capi_outbox`) & Meta Graph Dispatcher**:
+  - Includes `PostgresTransactionalOutbox` (`FOR UPDATE SKIP LOCKED`), `InMemoryTransactionalOutbox`, `drainOutboxBatch` with exponential backoff and `DEAD_LETTER` handling, typed Zod env config (`parseGatewayConfig`), and `createMetaGraphCapiDispatcher`.
 - **Canonical Order Evidence Integrity Helper**:
   - Optional `orderEvidence` payload computes a deterministic SHA-256 `orderEvidenceHash` over canonicalized order items, currency, value, and terms version without exposing PII.
 - **Event Match Quality (EMQ 0-10) Evaluator**:
@@ -91,7 +93,7 @@ x-signature: sha256=<hex_digest>
 
 ## Acknowledgments
 
-Special thanks to [Thushara Sanjeewa](https://www.linkedin.com/in/thusharadev/) for the architectural feedback on two-state `PROCESSING -> SENT` lease deduplication to avoid 48h key poisoning on transient 5xx/timeouts, durable PostgreSQL `UNIQUE (pixel_id, event_name, event_id)` revenue-event backing alongside Redis fast-path checks, and fail-loud single-replica guards for in-memory stores.
+Special thanks to [Thushara Sanjeewa](https://www.linkedin.com/in/thusharadev/) for the architectural feedback on two-state `PROCESSING -> SENT` lease deduplication to avoid 48h key poisoning on transient 5xx/timeouts, durable PostgreSQL `UNIQUE (pixel_id, event_name, event_id)` revenue-event backing with transactional outbox delivery alongside Redis fast-path checks, and fail-loud single-replica guards for in-memory stores.
 
 ## License
 

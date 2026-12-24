@@ -1,47 +1,91 @@
 import { serve } from '@hono/node-server';
-import { createApp } from './app.js';
+import { pathToFileURL } from 'node:url';
+import { createApp, type CapiDispatcher } from './app.js';
+import { parseGatewayConfig } from './config/env.js';
 import { InMemoryDedupStore } from './core/dedup-store.js';
 
-const port = Number(process.env.PORT ?? 3000);
-const host = process.env.HOST ?? '0.0.0.0';
-const isProduction = process.env.NODE_ENV === 'production';
-const rawHmacSecret = process.env.HMAC_SECRET?.trim() ?? '';
+export function createMetaGraphCapiDispatcher(options: {
+  accessToken: string;
+  apiVersion?: string;
+  fetchFn?: typeof fetch;
+}): CapiDispatcher {
+  const apiVersion = options.apiVersion ?? 'v24.0';
+  const fetchImpl = options.fetchFn ?? fetch;
 
-if (isProduction && rawHmacSecret.length < 32) {
-  console.error('FATAL: HMAC_SECRET must be set to at least 32 characters in production.');
-  process.exit(1);
+  return async (eventPayload) => {
+    const pixelId = String(eventPayload.pixelId ?? '').trim();
+    const endpoint = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(pixelId)}/events?access_token=${encodeURIComponent(options.accessToken)}`;
+
+    const body = {
+      data: [
+        {
+          event_name: eventPayload.eventName,
+          event_time: eventPayload.eventTime,
+          event_id: eventPayload.eventId,
+          action_source: eventPayload.actionSource,
+          user_data: eventPayload.userData,
+          custom_data: eventPayload.customData,
+        },
+      ],
+    };
+
+    const response = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(8_000),
+    });
+
+    return {
+      ok: response.ok,
+      status: response.status,
+      retryable: response.status >= 500 || response.status === 429,
+    };
+  };
 }
 
-const hmacSecret =
-  rawHmacSecret.length > 0 ? rawHmacSecret : 'dev-only-insecure-secret-do-not-use-in-prod';
-if (!rawHmacSecret) {
-  console.warn('WARN: HMAC_SECRET is not set; using development-only fallback secret.');
-}
-const hmacWindowSeconds = Number(process.env.HMAC_WINDOW_SECONDS ?? 300);
-const dedupTtlSeconds = Number(process.env.DEDUP_TTL_SECONDS ?? 172_800);
-const allowedWebOrigins = (process.env.ALLOWED_ORIGINS ?? '')
-  .split(',')
-  .map((o) => o.trim())
-  .filter(Boolean);
-
-const dedupStore = new InMemoryDedupStore({
-  defaultTtlSeconds: dedupTtlSeconds,
-});
-
-const app = createApp({
-  hmacSecret,
-  hmacWindowSeconds,
-  dedupStore,
-  allowedWebOrigins,
-});
-
-serve(
-  {
-    fetch: app.fetch,
-    port,
-    hostname: host,
-  },
-  (info) => {
-    console.log(`capi-dedup-gateway listening on http://${host}:${info.port}`);
+export function startGatewayServer(): void {
+  const config = parseGatewayConfig(process.env);
+  if (config.usedDevFallbackSecret) {
+    console.warn('WARN: HMAC_SECRET is not set; using development-only fallback secret.');
   }
-);
+
+  const dedupStore = new InMemoryDedupStore({
+    defaultTtlSeconds: config.dedupTtlSeconds,
+    defaultLeaseTtlSeconds: config.dedupLeaseTtlSeconds,
+    allowUnsafeMultiReplica: config.allowUnsafeMultiReplica,
+    env: process.env,
+  });
+
+  const capiDispatcher = config.metaCapiAccessToken
+    ? createMetaGraphCapiDispatcher({
+        accessToken: config.metaCapiAccessToken,
+        apiVersion: config.metaCapiApiVersion,
+      })
+    : undefined;
+
+  const app = createApp({
+    hmacSecret: config.hmacSecret,
+    hmacWindowSeconds: config.hmacWindowSeconds,
+    dedupStore,
+    allowedWebOrigins: [...config.allowedWebOrigins],
+    capiDispatcher,
+    leaseTtlSeconds: config.dedupLeaseTtlSeconds,
+  });
+
+  serve(
+    {
+      fetch: app.fetch,
+      port: config.port,
+      hostname: config.host,
+    },
+    (info) => {
+      console.log(`capi-dedup-gateway listening on http://${config.host}:${info.port}`);
+    }
+  );
+}
+
+const isEntrypoint = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+if (isEntrypoint) {
+  startGatewayServer();
+}

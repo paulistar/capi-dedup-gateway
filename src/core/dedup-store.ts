@@ -759,7 +759,12 @@ export class TieredDedupStore implements DedupStore {
     const durable = await this.durableStore.acquireLease(key, leaseTtlSeconds);
     if (durable.status === 'DEDUP_DROPPED') {
       if (fast.leaseToken) {
-        await this.fastPath.releaseLease(key, fast.leaseToken);
+        if (durable.state === 'SENT') {
+          const remainingTtlSeconds = Math.max(1, Math.floor((durable.expiresAt - Date.now()) / 1000));
+          await this.fastPath.commitSent(key, fast.leaseToken, remainingTtlSeconds);
+        } else {
+          await this.fastPath.releaseLease(key, fast.leaseToken);
+        }
       }
       return durable;
     }
@@ -810,7 +815,11 @@ export class TieredDedupStore implements DedupStore {
   async has(key: DedupKey): Promise<boolean> {
     if (await this.fastPath.has(key)) return true;
     if (!this.requiresDurable(key.eventName)) return false;
-    return this.durableStore.has(key);
+    const existsInDurable = await this.durableStore.has(key);
+    if (existsInDurable) {
+      await this.fastPath.checkAndMark(key);
+    }
+    return existsInDurable;
   }
 
   async clear(): Promise<void> {
